@@ -2,12 +2,19 @@
 // Talks only to our own server (server.py), which talks to the flight APIs.
 
 const REFRESH_MS = 10_000;          // ask for new positions every 10 s
-const ANIMATE_MS = 1_000;           // nudge planes forward every 1 s between refreshes
 const DEFAULT_CENTER = { lat: 28.6139, lon: 77.2090, name: "New Delhi" };
 const ROUTE_LOOKUPS_PER_REFRESH = 40;
-const TRAIL_POINTS = 90;            // ~15 min of history at one point per refresh
+const TAIL_SECONDS = 120;           // fading tail behind every plane
+const HISTORY_SECONDS = 900;        // the selected plane shows up to 15 min of trail
+const TAIL_SAMPLE_MS = 2000;        // record a tail point every 2 s
+const CORRECTION_MS = 3000;         // glide into fresh positions over 3 s instead of jumping
+const SNAP_KM = 5;                  // ...unless the plane is further off than this
+const MAX_EXTRAPOLATE_S = 45;       // stop predicting if data hasn't arrived for this long
 const LABELS_MIN_ZOOM = 8;
 const LABELS_MAX_PLANES = 60;
+
+// Colours for "domestic vs international" mode (keep in sync with style.css)
+const SCOPE_COLORS = { domestic: "#60a5fa", international: "#fbbf24", unknown: "#64748b" };
 
 // Altitude colour bands — keep in sync with --alt-* in style.css
 const ALT_GROUND = "#64748b";
@@ -26,8 +33,9 @@ const state = {
   planes: new Map(),     // hex -> plane data (latest from server, position animated)
   markers: new Map(),    // hex -> Leaflet marker
   routes: new Map(),     // callsign -> route info, or "pending"
-  trails: new Map(),     // hex -> [[lat, lon], ...]
+  history: new Map(),    // hex -> [{lat, lon, t}, ...] for the tails
   selected: null,        // hex of the selected plane
+  display: loadDisplay(), // what plane labels show, and how planes are coloured
   filter: "all",
   sort: "distance",
   source: "",
@@ -58,6 +66,47 @@ function altColor(p) {
 
 const kmh = (p) => (p.speed_kts == null ? null : p.speed_kts * 1.852);
 const label = (p) => p.callsign || p.registration || p.hex.toUpperCase();
+
+// ---- display options (remembered in this browser)
+function loadDisplay() {
+  try {
+    const d = JSON.parse(localStorage.getItem("fr-display") || "{}");
+    return {
+      label: ["flight", "airline", "dest", "off"].includes(d.label) ? d.label : "flight",
+      color: ["altitude", "scope"].includes(d.color) ? d.color : "altitude",
+    };
+  } catch {
+    return { label: "flight", color: "altitude" };
+  }
+}
+
+// Same country at both ends = domestic. Needs the route, so null until it's known.
+function flightScope(p) {
+  const r = routeOf(p);
+  const a = r?.origin?.country_iso, b = r?.destination?.country_iso;
+  if (!a || !b) return null;
+  return a === b ? "domestic" : "international";
+}
+
+function planeColor(p) {
+  if (state.display.color === "scope") return SCOPE_COLORS[flightScope(p) || "unknown"];
+  return altColor(p);
+}
+
+// Text next to the plane on the map. Falls back to the flight number (dimmed)
+// while the route is unknown, so a plane is never unlabeled by surprise.
+function mapLabel(p) {
+  const r = routeOf(p);
+  switch (state.display.label) {
+    case "airline": return r?.airline ? { text: r.airline } : { text: label(p), fallback: true };
+    case "dest": {
+      const d = r?.destination;
+      return d ? { text: `→ ${d.city || apCode(d)}` } : { text: label(p), fallback: true };
+    }
+    case "off": return { text: "" };
+    default: return { text: label(p) };
+  }
+}
 
 function phase(p) {
   if (p.on_ground) return { text: "On ground", color: ALT_GROUND };
@@ -148,9 +197,76 @@ const centerMarker = L.marker([state.center.lat, state.center.lon], {
   interactive: false, keyboard: false, zIndexOffset: -1000,
 }).addTo(map);
 
-// Selected plane: where it has been (solid) and where it is heading (dashed).
-const trailLine = L.polyline([], { weight: 2.5, opacity: 0.85, interactive: false, lineCap: "round" }).addTo(map);
+// Selected plane: dashed line to where it is heading.
 const projLine = L.polyline([], { color: "#ffffff", weight: 1.4, opacity: 0.45, dashArray: "3 7", interactive: false }).addTo(map);
+
+// Fading tails behind every plane, painted on one canvas under the plane icons.
+// (One canvas is far cheaper than hundreds of SVG lines being redrawn 60 times a second.)
+const TailLayer = L.Layer.extend({
+  onAdd(m) {
+    this._map = m;
+    // "leaflet-zoom-hide" hides it during zoom animations; it's redrawn right after.
+    this._canvas = L.DomUtil.create("canvas", "tail-canvas leaflet-zoom-hide");
+    m.getPanes().overlayPane.appendChild(this._canvas);
+    this._ctx = this._canvas.getContext("2d");
+    m.on("resize", this._resize, this);
+    this._resize();
+  },
+  onRemove(m) {
+    this._canvas.remove();
+    m.off("resize", this._resize, this);
+  },
+  _resize() {
+    const size = this._map.getSize();
+    this._dpr = window.devicePixelRatio || 1;
+    this._w = size.x;
+    this._h = size.y;
+    this._canvas.width = size.x * this._dpr;
+    this._canvas.height = size.y * this._dpr;
+    this._canvas.style.width = `${size.x}px`;
+    this._canvas.style.height = `${size.y}px`;
+  },
+  draw(now) {
+    const m = this._map, ctx = this._ctx;
+    // keep the canvas pinned to the screen while the map is dragged around
+    const topLeft = m.containerPointToLayerPoint([0, 0]);
+    L.DomUtil.setPosition(this._canvas, topLeft);
+    // exact (unrounded) position on the canvas, so tails glide as smoothly as the planes
+    const toCanvas = (lat, lon) => exactLayerPoint(L.latLng(lat, lon)).subtract(topLeft);
+    ctx.setTransform(this._dpr, 0, 0, this._dpr, 0, 0);
+    ctx.clearRect(0, 0, this._w, this._h);
+    ctx.lineCap = "round";
+    const pad = 200;
+
+    for (const [hex, p] of state.planes) {
+      const hist = state.history.get(hex);
+      if (!hist?.length) continue;
+      const selected = hex === state.selected;
+      const span = (selected ? HISTORY_SECONDS : TAIL_SECONDS) * 1000;
+      const head = toCanvas(p.lat, p.lon);
+      if (!selected && (head.x < -pad || head.y < -pad || head.x > this._w + pad || head.y > this._h + pad)) continue;
+
+      ctx.strokeStyle = planeColor(p);
+      ctx.lineWidth = selected ? 3 : 2;
+      const maxAlpha = selected ? 0.95 : 0.55;
+      // walk from the plane backwards; each older segment is a bit more transparent
+      let prev = head;
+      for (let i = hist.length - 1; i >= 0; i--) {
+        const age = (now - hist[i].t) / span;      // 0 = just now, 1 = end of the tail
+        if (age > 1) break;
+        const pt = toCanvas(hist[i].lat, hist[i].lon);
+        ctx.globalAlpha = maxAlpha * (1 - age) ** 1.6;
+        ctx.beginPath();
+        ctx.moveTo(prev.x, prev.y);
+        ctx.lineTo(pt.x, pt.y);
+        ctx.stroke();
+        prev = pt;
+      }
+    }
+    ctx.globalAlpha = 1;
+  },
+});
+const tails = new TailLayer().addTo(map);
 
 function updateSweep() {
   const el = sweepMarker.getElement()?.firstElementChild;
@@ -167,23 +283,46 @@ map.on("zoomstart", () => sweepMarker.getElement()?.firstElementChild?.classList
 map.on("zoomend", () => { updateSweep(); updateLabels(); });
 
 function updateLabels() {
-  const off = map.getZoom() < LABELS_MIN_ZOOM || state.planes.size > LABELS_MAX_PLANES;
+  const off = state.display.label === "off" || map.getZoom() < LABELS_MIN_ZOOM || state.planes.size > LABELS_MAX_PLANES;
   map.getContainer().classList.toggle("labels-off", off);
 }
 
 function planeIcon(p) {
-  const selected = p.hex === state.selected;
+  const lab = mapLabel(p);
   return L.divIcon({
-    className: "plane-marker" + (selected ? " selected" : ""),
-    html: `<div class="rot" style="transform:rotate(${p.track ?? 0}deg)">${planeSvg(altColor(p))}</div>` +
-          `<span class="plane-label">${esc(label(p))}</span>`,
+    className: "plane-marker" + (p.hex === state.selected ? " selected" : ""),
+    html: `<div class="rot" style="transform:rotate(${p._rot ?? p.track ?? 0}deg)">${planeSvg(planeColor(p))}</div>` +
+          `<span class="plane-label${lab.fallback ? " fallback" : ""}"${lab.text ? "" : " hidden"}>${esc(lab.text)}</span>`,
     iconSize: [26, 26],
     iconAnchor: [13, 13],
   });
 }
 
+// Update an existing plane icon in place (heading, colour, label, selected) instead of
+// rebuilding it — rebuilding would restart its CSS turn animation and cause a flicker.
+function updateMarkerLook(p) {
+  const marker = state.markers.get(p.hex);
+  const el = marker?.getElement();
+  if (!el) return;
+  const selected = p.hex === state.selected;
+  el.classList.toggle("selected", selected);
+  marker.setZIndexOffset(selected ? 1000 : 0);
+  el.querySelector(".rot").style.transform = `rotate(${p._rot ?? p.track ?? 0}deg)`;
+  el.querySelector("path").setAttribute("fill", planeColor(p));
+  const lab = mapLabel(p);
+  const span = el.querySelector(".plane-label");
+  if (span.textContent !== lab.text) span.textContent = lab.text;
+  span.hidden = !lab.text;
+  span.classList.toggle("fallback", !!lab.fallback);
+}
+
 // Clicking empty map: first click closes an open card, otherwise scan that spot.
 map.on("click", (e) => {
+  if (!$("#display-options").hidden) {
+    $("#display-options").hidden = true;
+    $("#display-toggle").setAttribute("aria-expanded", "false");
+    return;
+  }
   if (state.selected) return closeDetails();
   setCenter(e.latlng.lat, e.latlng.lng, "Selected spot", { fly: false });
 });
@@ -258,7 +397,7 @@ function clearPlanes() {
   for (const m of state.markers.values()) m.remove();
   state.markers.clear();
   state.planes.clear();
-  state.trails.clear();
+  state.history.clear();
   state.lastUpdate = 0;
   closeDetails();
   renderAll();
@@ -295,17 +434,31 @@ function applyPlanes(list) {
 
   for (const p of list) {
     seen.add(p.hex);
-    // remember where/when this position was true, for smooth animation
+    const old = state.planes.get(p.hex);
+
+    // The reported position was true `seen` seconds ago; from there we predict forward.
     p._baseLat = p.lat;
     p._baseLon = p.lon;
     p._baseTime = now - (p.seen || 0) * 1000;
-    state.planes.set(p.hex, p);
 
-    const trail = state.trails.get(p.hex) || [];
-    const last = trail[trail.length - 1];
-    if (!last || last[0] !== p.lat || last[1] !== p.lon) trail.push([p.lat, p.lon]);
-    if (trail.length > TRAIL_POINTS) trail.shift();
-    state.trails.set(p.hex, trail);
+    // Turn the nose the short way round (350° → 10° is a 20° turn, not 340°).
+    const track = p.track ?? old?.track ?? 0;
+    const prevRot = old?._rot ?? track;
+    p._rot = prevRot + ((((track - prevRot) % 360) + 540) % 360 - 180);
+
+    // Where it's drawn right now vs. where the fresh data says it is right now.
+    // Instead of jumping, remember the difference and fade it out over CORRECTION_MS.
+    const predicted = predictPosition(p, now);
+    p._offLat = 0;
+    p._offLon = 0;
+    if (old && distanceKm(old.lat, old.lon, predicted.lat, predicted.lon) < SNAP_KM) {
+      p._offLat = old.lat - predicted.lat;
+      p._offLon = old.lon - predicted.lon;
+    }
+    p._offTime = now;
+    p.lat = predicted.lat + p._offLat;
+    p.lon = predicted.lon + p._offLon;
+    state.planes.set(p.hex, p);
 
     let marker = state.markers.get(p.hex);
     if (!marker) {
@@ -314,10 +467,8 @@ function applyPlanes(list) {
         .addTo(map);
       state.markers.set(p.hex, marker);
     } else {
-      marker.setLatLng([p.lat, p.lon]);
-      marker.setIcon(planeIcon(p));
+      updateMarkerLook(p);
     }
-    if (p.hex === state.selected) marker.setZIndexOffset(1000);
   }
 
   // planes that left the area
@@ -326,7 +477,7 @@ function applyPlanes(list) {
       marker.remove();
       state.markers.delete(hex);
       state.planes.delete(hex);
-      state.trails.delete(hex);
+      state.history.delete(hex);
       if (state.selected === hex) closeDetails();
     }
   }
@@ -335,21 +486,71 @@ function applyPlanes(list) {
   renderAll();
 }
 
-// Move each plane forward along its heading using its speed (dead reckoning),
-// so the map feels live between the 10-second refreshes.
-function animate() {
+// Dead reckoning: from the last reported position, move along the heading at the
+// reported speed. Planes on the ground just sit at their last position.
+function predictPosition(p, now) {
+  if (p.on_ground || !p.speed_kts || p.track == null) return { lat: p._baseLat, lon: p._baseLon };
+  const secs = Math.max(0, Math.min((now - p._baseTime) / 1000, MAX_EXTRAPOLATE_S));
+  const distKm = (p.speed_kts * 1.852 * secs) / 3600;
+  const rad = (p.track * Math.PI) / 180;
+  return {
+    lat: p._baseLat + (distKm * Math.cos(rad)) / 111.32,
+    lon: p._baseLon + (distKm * Math.sin(rad)) / (111.32 * Math.cos((p._baseLat * Math.PI) / 180)),
+  };
+}
+
+// Leaflet's own setLatLng rounds icon positions to whole pixels. A plane at cruise
+// speed moves less than a pixel per frame at most zoom levels, so that rounding makes
+// it hop a pixel at a time. Here we place the icon at the exact (fractional) spot.
+// (map.latLngToLayerPoint rounds as well, so we do that maths ourselves too.)
+function exactLayerPoint(latlng) {
+  return map.project(latlng).subtract(map.getPixelOrigin());
+}
+
+function placeMarker(marker, lat, lon) {
+  const el = marker?.getElement();
+  if (!el) return;
+  marker._latlng = L.latLng(lat, lon); // keep Leaflet's record in sync (it re-places icons after zooms)
+  const pt = exactLayerPoint(marker._latlng);
+  L.DomUtil.setPosition(el, pt);
+  el.style.zIndex = Math.round(pt.y) + (marker.options.zIndexOffset || 0);
+}
+
+// Smooth fade from 1 to 0 (eases in and out, so the correction never "kicks").
+const fadeOut = (x) => (x >= 1 ? 0 : 1 - x * x * (3 - 2 * x));
+
+// ---- animation loop: runs every screen refresh (usually 60 times a second)
+let zooming = false;
+let lastFrame = 0;
+map.on("zoomstart", () => { zooming = true; });
+map.on("zoomend", () => { zooming = false; });
+
+function frame(ts) {
+  requestAnimationFrame(frame);
+  if (document.hidden) return;
+  // with lots of planes on screen, ~30 fps is plenty and saves battery
+  if (state.planes.size > 150 && ts - lastFrame < 30) return;
+  lastFrame = ts;
+
   const now = Date.now();
   for (const [hex, p] of state.planes) {
-    if (p.on_ground || !p.speed_kts || p.track == null) continue;
-    const secs = Math.min((now - p._baseTime) / 1000, 20);
-    const distKm = (p.speed_kts * 1.852 * secs) / 3600;
-    const rad = (p.track * Math.PI) / 180;
-    p.lat = p._baseLat + (distKm * Math.cos(rad)) / 111.32;
-    p.lon = p._baseLon + (distKm * Math.sin(rad)) / (111.32 * Math.cos((p._baseLat * Math.PI) / 180));
-    state.markers.get(hex)?.setLatLng([p.lat, p.lon]);
+    const pos = predictPosition(p, now);
+    const k = fadeOut((now - p._offTime) / CORRECTION_MS);
+    p.lat = pos.lat + p._offLat * k;
+    p.lon = pos.lon + p._offLon * k;
+    // Leaflet animates markers itself while zooming; moving them then would jitter.
+    if (!zooming) placeMarker(state.markers.get(hex), p.lat, p.lon);
+
+    // remember a point for the tail every TAIL_SAMPLE_MS
+    let hist = state.history.get(hex);
+    if (!hist) state.history.set(hex, (hist = []));
+    if (!hist.length || now - hist[hist.length - 1].t >= TAIL_SAMPLE_MS) {
+      hist.push({ lat: p.lat, lon: p.lon, t: now });
+      while (hist.length && hist[0].t < now - HISTORY_SECONDS * 1000) hist.shift();
+    }
   }
+  if (!zooming) tails.draw(now);
   updateSelectedPath();
-  updateStatusLine();
 }
 
 function updateStatusLine() {
@@ -391,6 +592,8 @@ async function fetchRoute(callsign) {
     state.routes.delete(callsign); // try again on a later refresh
     return null;
   }
+  // the label / colour of this plane may depend on its route
+  for (const pl of state.planes.values()) if (pl.callsign === callsign) updateMarkerLook(pl);
   renderList();
   const sel = state.planes.get(state.selected);
   if (sel && sel.callsign === callsign) { renderDetails(); updateSelectedPath(); }
@@ -509,7 +712,8 @@ function renderList() {
 
 function flightRow(p) {
   const r = routeOf(p);
-  const color = altColor(p);
+  const color = planeColor(p);
+  const scope = flightScope(p);
   const route = r
     ? `<b>${esc(apCode(r.origin))}</b><span class="arrow">→</span><b>${esc(apCode(r.destination))}</b><span class="city">${esc(r.destination?.city || r.destination?.name || "")}</span>`
     : `<span class="unknown">${routePending(p) ? "Looking up route…" : esc(p.aircraft || p.type || "Route unknown")}</span>`;
@@ -525,9 +729,9 @@ function flightRow(p) {
         </div>
         <div class="f-route">${route}</div>
         <div class="f-nums mono">
-          <span class="alt">${esc(fmtAlt(p))}</span>
+          <span class="alt" style="color:${altColor(p)}">${esc(fmtAlt(p))}</span>
           <span>${speed != null ? `${Math.round(speed)} km/h` : "—"}</span>
-          ${r && p.type ? `<span>${esc(p.type)}</span>` : ""}
+          ${scope ? `<span class="badge" style="--b:${SCOPE_COLORS[scope]}">${scope === "domestic" ? "Domestic" : "International"}</span>` : ""}
         </div>
       </div>
     </li>`;
@@ -547,8 +751,7 @@ function selectPlane(hex, { pan = false } = {}) {
   state.selected = hex;
   for (const h of [prev, hex]) {
     const pl = state.planes.get(h);
-    const m = state.markers.get(h);
-    if (pl && m) { m.setIcon(planeIcon(pl)); m.setZIndexOffset(h === hex ? 1000 : 0); }
+    if (pl) updateMarkerLook(pl);
   }
   if (pan) map.panTo([p.lat, p.lon], { animate: true });
   if (p.callsign) fetchRoute(p.callsign);
@@ -563,8 +766,7 @@ function closeDetails() {
   state.selected = null;
   $("#details").classList.remove("open");
   const pl = prev && state.planes.get(prev);
-  const m = prev && state.markers.get(prev);
-  if (pl && m) { m.setIcon(planeIcon(pl)); m.setZIndexOffset(0); }
+  if (pl) updateMarkerLook(pl);
   updateSelectedPath();
   renderList();
 }
@@ -572,12 +774,9 @@ function closeDetails() {
 function updateSelectedPath() {
   const p = state.planes.get(state.selected);
   if (!p) {
-    trailLine.setLatLngs([]);
-    projLine.setLatLngs([]);
+    if (projLine.getLatLngs().length) projLine.setLatLngs([]);
     return;
   }
-  trailLine.setLatLngs([...(state.trails.get(p.hex) || []), [p.lat, p.lon]]);
-  trailLine.setStyle({ color: altColor(p) });
   const r = routeOf(p);
   const d = r?.destination;
   const trusted = r && !routeProgress(p, r)?.suspicious;
@@ -592,6 +791,7 @@ function renderDetails() {
   const color = altColor(p);
   const speed = kmh(p);
   const title = label(p);
+  const scope = flightScope(p);
 
   // ---- route / boarding pass
   let routeHtml;
@@ -643,6 +843,7 @@ function renderDetails() {
     </div>
     <div class="d-tags">
       <span class="tag phase" style="--c:${ph.color}"><i></i>${ph.text}</span>
+      ${scope ? `<span class="tag phase" style="--c:${SCOPE_COLORS[scope]}"><i></i>${scope === "domestic" ? `Domestic · ${esc(r.origin?.country || "")}` : `International · ${esc(r.origin?.country || "?")} → ${esc(r.destination?.country || "?")}`}</span>` : ""}
       ${p.type ? `<span class="tag">${esc(p.aircraft || p.type)}</span>` : ""}
     </div>
 
@@ -658,7 +859,7 @@ function renderDetails() {
       <div class="tile">
         <div class="tile-label">Ground speed</div>
         <div class="tile-value">${speed != null ? `${Math.round(speed)}<small>km/h</small>` : "—"}</div>
-        <div class="tile-sub">${p.speed_kts != null ? `${Math.round(p.speed_kts)} knots` : "&nbsp;"}</div>
+        <div class="tile-sub">${speed != null && speed > 30 ? `${(speed / 60).toFixed(speed >= 600 ? 0 : 1)} km a minute` : "&nbsp;"}</div>
         <div class="gauge"><i style="width:${spdPct}%;background:${ACCENT}"></i></div>
       </div>
       <div class="tile tile-flex">
@@ -672,14 +873,14 @@ function renderDetails() {
       </div>
       <div class="tile tile-flex">
         <span class="vs-arrow" style="--c:${ph.color}"><span style="display:block;transform:rotate(${vsRot}deg)">${ICON_ARROW}</span></span>
-        <div><div class="tile-label">Vertical</div><div class="tile-value">${p.on_ground ? "—" : `${vs > 0 ? "+" : ""}${num(vs)}<small>ft/m</small>`}</div></div>
+        <div><div class="tile-label">Going</div><div class="tile-value tile-word">${p.on_ground ? "Taxiing" : vs > 300 ? "Up" : vs < -300 ? "Down" : "Level"}</div>
+          <div class="tile-sub">${p.on_ground ? "on the ground" : Math.abs(vs) > 300 ? `${num(Math.abs(vs) * 0.3048)} m per minute` : "holding altitude"}</div></div>
       </div>
     </div>
 
     <dl class="d-meta">
-      <div><dt>Reg</dt><dd>${esc(p.registration || "—")}</dd></div>
-      <div><dt>Type</dt><dd>${esc(p.type || "—")}</dd></div>
-      <div><dt>Squawk</dt><dd>${esc(p.squawk || "—")}</dd></div>
+      <div><dt>Plane ID</dt><dd>${esc(p.registration || "—")}</dd></div>
+      <div><dt>Model</dt><dd>${esc(p.type || "—")}</dd></div>
       <div><dt>From you</dt><dd>${p.distance_km} km</dd></div>
     </dl>
     ${p.emergency ? '<div class="emergency">⚠ Broadcasting an emergency code</div>' : ""}`;
@@ -690,6 +891,27 @@ function renderDetails() {
 let searchResults = [];
 let searchActive = -1;
 
+// Ask our server first (it tries several search services). If even that fails,
+// ask Photon straight from the browser — it allows that, and your own connection
+// is never blocked the way shared cloud servers sometimes are.
+async function searchPlaces(q) {
+  const c = map.getCenter();
+  const near = `&lat=${c.lat.toFixed(3)}&lon=${c.lng.toFixed(3)}`;
+  try {
+    return await api(`/api/geocode?q=${encodeURIComponent(q)}${near}`);
+  } catch (err) {
+    console.warn("Server search failed, asking Photon directly:", err.message);
+    const res = await fetch(`https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&limit=6${near}`);
+    if (!res.ok) throw new Error("search services unavailable");
+    const data = await res.json();
+    return (data.features || []).map((f) => {
+      const pr = f.properties || {};
+      const parts = [pr.name, pr.city || pr.county, pr.state, pr.country].filter(Boolean);
+      return { name: [...new Set(parts)].join(", "), lat: f.geometry.coordinates[1], lon: f.geometry.coordinates[0] };
+    });
+  }
+}
+
 $("#search-form").addEventListener("submit", async (e) => {
   e.preventDefault();
   const q = $("#search").value.trim();
@@ -698,7 +920,7 @@ $("#search-form").addEventListener("submit", async (e) => {
   box.hidden = false;
   box.innerHTML = '<li class="info">Searching…</li>';
   try {
-    searchResults = await api(`/api/geocode?q=${encodeURIComponent(q)}`);
+    searchResults = await searchPlaces(q);
     searchActive = -1;
     if (!searchResults.length) {
       box.innerHTML = '<li class="info">No places found.</li>';
@@ -749,6 +971,40 @@ $("#search").addEventListener("keydown", (e) => {
 
 document.addEventListener("click", (e) => {
   if (!e.target.closest("#search-form")) $("#search-results").hidden = true;
+});
+
+// ------------------------------------------------------------------ map display options
+
+function applyDisplay() {
+  const d = state.display;
+  document.querySelectorAll("#opt-label button").forEach((b) => b.classList.toggle("active", b.dataset.v === d.label));
+  document.querySelectorAll("#opt-color button").forEach((b) => b.classList.toggle("active", b.dataset.v === d.color));
+  $("#legend-altitude").hidden = d.color !== "altitude";
+  $("#legend-scope").hidden = d.color !== "scope";
+  for (const p of state.planes.values()) updateMarkerLook(p);
+  updateLabels();
+  renderList();
+  renderDetails();
+}
+
+function setDisplay(change) {
+  Object.assign(state.display, change);
+  try { localStorage.setItem("fr-display", JSON.stringify(state.display)); } catch { /* private mode */ }
+  applyDisplay();
+}
+
+$("#display-toggle").addEventListener("click", () => {
+  const box = $("#display-options");
+  box.hidden = !box.hidden;
+  $("#display-toggle").setAttribute("aria-expanded", String(!box.hidden));
+});
+$("#opt-label").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-v]");
+  if (b) setDisplay({ label: b.dataset.v });
+});
+$("#opt-color").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-v]");
+  if (b) setDisplay({ color: b.dataset.v });
 });
 
 // ------------------------------------------------------------------ controls & keyboard
@@ -927,6 +1183,8 @@ $("#place-name").textContent = "Locating…";
 $("#place-coords").textContent = fmtCoords(state.center.lat, state.center.lon);
 map.setView(visibleCenter(L.latLng(state.center.lat, state.center.lon), 9), 9);
 renderAll();
+applyDisplay();
 updateSweep();
-setInterval(animate, ANIMATE_MS);
+requestAnimationFrame(frame);
+setInterval(updateStatusLine, 1000);
 locateMe();

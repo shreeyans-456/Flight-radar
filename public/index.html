@@ -92,13 +92,44 @@
   <!-- ============ right panel: selected flight ============ -->
   <section id="details" class="panel" aria-live="polite"></section>
 
-  <!-- ============ altitude legend ============ -->
+  <!-- ============ legend + map display options ============ -->
   <div id="legend" class="panel">
-    <span class="legend-title">Altitude</span>
-    <span class="legend-ground"><i></i>Ground</span>
-    <div class="legend-scale">
-      <div class="legend-bar"></div>
-      <div class="legend-ticks mono"><span>0</span><span>5k</span><span>15k</span><span>25k</span><span>35k+ ft</span></div>
+    <div id="display-options" hidden>
+      <div class="opt">
+        <span class="opt-label">Plane labels</span>
+        <div id="opt-label" class="seg seg-xs" role="radiogroup" aria-label="Plane labels">
+          <button type="button" data-v="flight">Flight</button>
+          <button type="button" data-v="airline">Airline</button>
+          <button type="button" data-v="dest">Destination</button>
+          <button type="button" data-v="off">None</button>
+        </div>
+      </div>
+      <div class="opt">
+        <span class="opt-label">Colour planes by</span>
+        <div id="opt-color" class="seg seg-xs" role="radiogroup" aria-label="Colour planes by">
+          <button type="button" data-v="altitude">Altitude</button>
+          <button type="button" data-v="scope">Domestic / International</button>
+        </div>
+      </div>
+    </div>
+    <div class="legend-row">
+      <div id="legend-altitude" class="legend-body">
+        <span class="legend-title">Altitude</span>
+        <span class="legend-ground"><i></i>Ground</span>
+        <div class="legend-scale">
+          <div class="legend-bar"></div>
+          <div class="legend-ticks mono"><span>0</span><span>5k</span><span>15k</span><span>25k</span><span>35k+ ft</span></div>
+        </div>
+      </div>
+      <div id="legend-scope" class="legend-body" hidden>
+        <span class="swatch"><i style="background:var(--scope-dom)"></i>Domestic</span>
+        <span class="swatch"><i style="background:var(--scope-intl)"></i>International</span>
+        <span class="swatch"><i style="background:var(--scope-unknown)"></i>Unknown</span>
+      </div>
+      <button id="display-toggle" type="button" class="icon-btn" aria-expanded="false" aria-controls="display-options" title="Map display options">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>
+        <span>Display</span>
+      </button>
     </div>
   </div>
 

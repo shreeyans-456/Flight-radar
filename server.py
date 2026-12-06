@@ -18,6 +18,7 @@ Only uses Python's standard library - nothing to install.
 import json
 import math
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -179,6 +180,7 @@ def airport(a):
         "country": a.get("country_name"),
         "iata": a.get("iata_code"),
         "icao": a.get("icao_code"),
+        "country_iso": a.get("country_iso_name"),  # e.g. "IN" - used for domestic vs international
         "lat": a.get("latitude"),
         "lon": a.get("longitude"),
     }
@@ -216,19 +218,87 @@ def get_route(callsign):
 # ---------------------------------------------------------------- place search
 
 
-def geocode(q):
-    key = ("geo", q.lower())
-    cached = cache_get(key)
-    if cached:
-        return cached
+AIRPORT_WORDS = re.compile(r"\b(airport|airfield|aerodrome|terminal)\b", re.IGNORECASE)
+
+
+def join_name(parts):
+    """'Mumbai', 'Mumbai', 'Maharashtra', 'India' -> 'Mumbai, Maharashtra, India'"""
+    return ", ".join(dict.fromkeys(p for p in parts if p))
+
+
+def photon_search(q, lat=None, lon=None, airports_only=False):
+    """Photon (photon.komoot.io): free OpenStreetMap search that is friendly to apps on cloud servers."""
+    params = {"q": q, "limit": 6}
+    if lat is not None and lon is not None:
+        params.update(lat=round(lat, 3), lon=round(lon, 3))  # rank results near the map first
+    url = "https://photon.komoot.io/api/?" + urllib.parse.urlencode(params)
+    if airports_only:
+        url += "&osm_tag=aeroway:aerodrome"
+    out = []
+    for f in fetch_json(url).get("features", []):
+        pr = f.get("properties") or {}
+        lon_, lat_ = f["geometry"]["coordinates"][:2]
+        out.append({
+            "name": join_name([pr.get("name"), pr.get("city") or pr.get("county"), pr.get("state"), pr.get("country")]),
+            "lat": lat_,
+            "lon": lon_,
+        })
+    return out
+
+
+def nominatim_search(q):
     nominatim_throttle.wait()
-    url = "https://nominatim.openstreetmap.org/search?" + urllib.parse.urlencode(
-        {"q": q, "format": "json", "limit": 5}
-    )
-    data = fetch_json(url)
-    result = [{"name": d["display_name"], "lat": float(d["lat"]), "lon": float(d["lon"])} for d in data]
-    cache_set(key, result, 24 * 3600)
-    return result
+    url = "https://nominatim.openstreetmap.org/search?" + urllib.parse.urlencode({"q": q, "format": "json", "limit": 6})
+    return [{"name": d["display_name"], "lat": float(d["lat"]), "lon": float(d["lon"])} for d in fetch_json(url)]
+
+
+def openmeteo_search(q):
+    url = "https://geocoding-api.open-meteo.com/v1/search?" + urllib.parse.urlencode({"name": q, "count": 6})
+    return [
+        {"name": join_name([d.get("name"), d.get("admin1"), d.get("country")]), "lat": d["latitude"], "lon": d["longitude"]}
+        for d in fetch_json(url).get("results") or []
+    ]
+
+
+def geocode(q, lat=None, lon=None):
+    """Find places. Tries Photon first, then Nominatim, then Open-Meteo, so one service
+    blocking or failing (Nominatim blocks many cloud servers) doesn't break search."""
+    q = q.strip()[:120]
+    want_airport = bool(AIRPORT_WORDS.search(q))
+    bias = (round(lat, 1), round(lon, 1)) if lat is not None and lon is not None else None
+    key = ("geo", q.lower(), bias if want_airport else None)
+    cached = cache_get(key)
+    if cached is not None:
+        return cached
+
+    results, attempts = [], []
+    try:
+        if want_airport:
+            results += photon_search(q, lat, lon, airports_only=True)
+        results += photon_search(q, lat, lon)
+    except Exception as e:
+        attempts.append(f"photon: {e}")
+    for name, search in (("nominatim", nominatim_search), ("open-meteo", openmeteo_search)):
+        if results:
+            break
+        try:
+            results = search(q)
+        except Exception as e:
+            attempts.append(f"{name}: {e}")
+    if not results and attempts:
+        print("[geocode] all services failed:", "; ".join(attempts))
+        raise RuntimeError("all place-search services failed")
+
+    # drop near-duplicates (same spot listed twice), keep the best 6
+    unique, seen = [], set()
+    for r in results:
+        spot = (round(r["lat"], 2), round(r["lon"], 2))
+        if spot not in seen and r["name"]:
+            seen.add(spot)
+            unique.append(r)
+    unique = unique[:6]
+    cache_set(key, unique, 24 * 3600)
+    return unique
 
 
 # ---------------------------------------------------------------- web server
@@ -240,12 +310,15 @@ class Handler(SimpleHTTPRequestHandler):
 
     def send_json(self, obj, status=200):
         body = json.dumps(obj).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass  # the visitor closed or reloaded the page before we answered - nothing to do
 
     def do_GET(self):
         url = urllib.parse.urlparse(self.path)
@@ -262,7 +335,9 @@ class Handler(SimpleHTTPRequestHandler):
             if url.path == "/api/route":
                 return self.send_json(get_route(q["callsign"]))
             if url.path == "/api/geocode":
-                return self.send_json(geocode(q["q"]))
+                lat = float(q["lat"]) if "lat" in q else None
+                lon = float(q["lon"]) if "lon" in q else None
+                return self.send_json(geocode(q["q"], lat, lon))
             return self.send_json({"error": "not found"}, 404)
         except (KeyError, ValueError) as e:
             return self.send_json({"error": f"bad request: {e}"}, 400)

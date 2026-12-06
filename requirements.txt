@@ -1,0 +1,2 @@
+# No packages needed: server.py uses only Python's standard library.
+# (This file exists because hosting services look for it.)

@@ -1,0 +1,11 @@
+# Render "Blueprint": tells render.com how to run this app.
+# Render reads this file automatically when you create a Blueprint from the GitHub repo.
+services:
+  - type: web
+    name: flight-radar
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python server.py
+    healthCheckPath: /
+    autoDeploy: true   # every push to GitHub redeploys the site

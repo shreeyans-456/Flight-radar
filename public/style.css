@@ -479,18 +479,33 @@ svg { display: block; }
   .foot-hint { display: none; }
 }
 
+/* drag handles only exist on phones */
+.sheet-handle { display: none; }
+
 /* ---------------------------------------------------------- phone: bottom sheets */
 @media (max-width: 760px) {
   :root { --gap: 10px; }
   #sidebar {
     top: auto; left: 0; right: 0; bottom: 0;
-    width: auto; height: 54%;
+    width: auto;
+    height: var(--sheet-h, 54%);      /* set by the drag code in app.js */
     border-radius: 20px 20px 0 0;
     padding: 10px 14px 0;
     gap: 10px;
     border-bottom: none;
+    transition: height .32s cubic-bezier(.2, .8, .2, 1);
   }
-  #sidebar::before { content: ""; align-self: center; width: 38px; height: 4px; border-radius: 2px; background: var(--line-strong); margin-bottom: -2px; }
+  #sidebar.dragging, #details.dragging { transition: none; }
+
+  .sheet-handle {
+    display: flex; justify-content: center; align-items: center; flex-shrink: 0;
+    width: calc(100% + 28px); height: 28px; margin: -10px -14px -8px; padding: 0;
+    border: none; background: none;
+    cursor: grab; touch-action: none;
+  }
+  .sheet-handle i { width: 42px; height: 5px; border-radius: 3px; background: rgba(255,255,255,.28); transition: background .15s, width .15s; }
+  .sheet-handle:active i, .dragging .sheet-handle i { width: 54px; background: rgba(255,255,255,.5); }
+  .brand { touch-action: none; cursor: grab; }   /* the title row is a drag area too */
   .brand p, .logo { display: none; }
   .brand h1 { font-size: 16px; }
   .stats { gap: 5px; }
@@ -506,14 +521,21 @@ svg { display: block; }
     border-radius: 20px 20px 0 0;
     z-index: 1100;
     transform: translateY(30px);
+    padding-top: 10px;
     padding-bottom: calc(20px + env(safe-area-inset-bottom));
   }
+  #details .d-handle { width: calc(100% + 40px); margin: -10px -20px 4px; }
+  #details .d-op, #details .d-title { touch-action: none; }
+  #details .d-close { top: 22px; }
   #legend { top: var(--gap); right: var(--gap); bottom: auto; padding: 7px 10px; gap: 8px; }
   .legend-title, .legend-ground { display: none; }
   .legend-scale { width: 150px; }
-  .leaflet-bottom.leaflet-right { bottom: calc(54% + 10px); right: 0; }
+  .leaflet-bottom.leaflet-right { bottom: calc(var(--sheet-h, 54%) + 10px); right: 0; transition: bottom .32s cubic-bezier(.2, .8, .2, 1), opacity .2s; }
+  .sheet-dragging .leaflet-bottom.leaflet-right, .sheet-dragging .leaflet-control-attribution { transition: none; }
+  .sheet-full .leaflet-bottom.leaflet-right { opacity: 0; pointer-events: none; }
   .leaflet-bottom.leaflet-right .leaflet-control-attribution {
-    right: auto; left: 0; bottom: calc(54% + 1px);
+    right: auto; left: 0; bottom: calc(var(--sheet-h, 54%) + 1px);
+    transition: bottom .32s cubic-bezier(.2, .8, .2, 1);
     font-size: 9px; border-radius: 0 6px 0 0; max-width: 70%;
   }
   #toast { top: 60px; }

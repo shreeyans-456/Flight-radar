@@ -634,6 +634,7 @@ function renderDetails() {
   const track = p.track ?? 0;
 
   $("#details").innerHTML = `
+    <div class="sheet-handle d-handle" aria-hidden="true"><i></i></div>
     <button class="d-close" type="button" aria-label="Close" onclick="closeDetails()">${ICON_CLOSE}</button>
     <div class="d-op">${esc(r?.airline || p.aircraft || "Unknown operator")}</div>
     <div class="d-title">
@@ -719,8 +720,14 @@ function pickSearchResult(i) {
   $("#search-results").hidden = true;
   $("#search").value = name;
   $("#search").blur();
+  setSheet("half");
   setCenter(r.lat, r.lon, name);
 }
+
+// On phones, open the sheet fully while searching so the results aren't cut off.
+$("#search").addEventListener("focus", () => {
+  if (isMobile() && sheet.state !== "full") setSheet("full");
+});
 
 $("#search-results").addEventListener("click", (e) => {
   const li = e.target.closest("li[data-i]");
@@ -783,8 +790,139 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden) refresh(); // catch up when you come back to the tab
 });
 
+// ------------------------------------------------------------------ phone bottom sheet (drag up / down)
+//
+// Three resting heights: "peek" (just title + search, map almost full screen),
+// "half" (default) and "full" (long list). Drag the handle or title row, or tap the handle.
+
+const sheet = { state: "half", drag: null };
+const SHEET_ORDER = ["peek", "half", "full"];
+const isMobile = () => window.innerWidth <= 760;
+
+function sheetHeights() {
+  const form = $("#search-form");
+  const vh = window.innerHeight;
+  const full = Math.round(vh * 0.9);
+  // "half" must show at least ~2 flights below the stats, even on short phones
+  const listTop = $("#flight-list").offsetTop;
+  const half = Math.round(Math.min(full - 40, Math.max(vh * 0.54, listTop + 190)));
+  return {
+    peek: Math.round(form.offsetTop + form.offsetHeight + 8), // just below the search box
+    half,
+    full,
+  };
+}
+
+function applySheetHeight(px) {
+  document.documentElement.style.setProperty("--sheet-h", `${px}px`);
+  document.body.classList.toggle("sheet-full", px > window.innerHeight * 0.72);
+}
+
+function setSheet(name) {
+  if (!isMobile()) return;
+  sheet.state = name;
+  applySheetHeight(sheetHeights()[name]);
+}
+
+function sheetPointerDown(e) {
+  if (!isMobile()) return;
+  // let real controls inside the title row (none today, but just in case) work normally
+  if (e.target.closest("input, select, a, button:not(.sheet-handle)")) return;
+  sheet.drag = {
+    startY: e.clientY,
+    startH: $("#sidebar").getBoundingClientRect().height,
+    startT: performance.now(),
+    moved: false,
+  };
+  $("#sidebar").classList.add("dragging");
+  document.body.classList.add("sheet-dragging");
+  e.currentTarget.setPointerCapture(e.pointerId);
+}
+
+function sheetPointerMove(e) {
+  const d = sheet.drag;
+  if (!d) return;
+  const dy = d.startY - e.clientY;            // positive = finger moved up
+  if (Math.abs(dy) > 5) d.moved = true;
+  const { peek, full } = sheetHeights();
+  // follow the finger, with a little rubber-band past the ends
+  let h = d.startH + dy;
+  if (h < peek) h = peek - (peek - h) * 0.25;
+  if (h > full) h = full + (h - full) * 0.25;
+  applySheetHeight(Math.round(h));
+}
+
+function sheetPointerUp(e) {
+  const d = sheet.drag;
+  if (!d) return;
+  sheet.drag = null;
+  $("#sidebar").classList.remove("dragging");
+  document.body.classList.remove("sheet-dragging");
+
+  if (!d.moved) {
+    // a tap: small bar → half, half → small bar, full → half
+    setSheet(sheet.state === "half" ? "peek" : "half");
+    return;
+  }
+  const heights = sheetHeights();
+  const h = $("#sidebar").getBoundingClientRect().height;
+  const velocity = (d.startY - e.clientY) / Math.max(1, performance.now() - d.startT); // px per ms, + = up
+  let i = SHEET_ORDER.indexOf(sheet.state);
+  if (velocity > 0.45) i = SHEET_ORDER.findIndex((n) => heights[n] > h + 10);       // quick flick up
+  else if (velocity < -0.45) i = SHEET_ORDER.findLastIndex((n) => heights[n] < h - 10); // quick flick down
+  else i = SHEET_ORDER.reduce((best, n, j) =>                                      // slow drag: nearest
+    Math.abs(heights[n] - h) < Math.abs(heights[SHEET_ORDER[best]] - h) ? j : best, 0);
+  if (i < 0) i = velocity > 0 ? SHEET_ORDER.length - 1 : 0;
+  setSheet(SHEET_ORDER[i]);
+}
+
+for (const el of [$(".sheet-handle"), $(".brand")]) {
+  el.addEventListener("pointerdown", sheetPointerDown);
+  el.addEventListener("pointermove", sheetPointerMove);
+  el.addEventListener("pointerup", sheetPointerUp);
+  el.addEventListener("pointercancel", sheetPointerUp);
+}
+
+window.addEventListener("resize", () => {
+  if (isMobile()) setSheet(sheet.state);
+  else document.body.classList.remove("sheet-full");
+});
+
+// Flight card on phones: drag it down to close.
+(() => {
+  const card = $("#details");
+  let drag = null;
+  card.addEventListener("pointerdown", (e) => {
+    if (!isMobile() || !e.target.closest(".d-handle, .d-op, .d-title") || e.target.closest("button")) return;
+    drag = { y: e.clientY, t: performance.now(), dy: 0 };
+    card.classList.add("dragging");
+    card.setPointerCapture(e.pointerId);
+  });
+  card.addEventListener("pointermove", (e) => {
+    if (!drag) return;
+    drag.dy = Math.max(0, e.clientY - drag.y);
+    card.style.transform = `translateY(${drag.dy}px)`;
+  });
+  const end = () => {
+    if (!drag) return;
+    const fast = drag.dy / Math.max(1, performance.now() - drag.t) > 0.5;
+    const shouldClose = drag.dy > 90 || (fast && drag.dy > 30);
+    drag = null;
+    card.classList.remove("dragging");
+    card.style.transform = "";   // glide back up, or down and away if closing
+    if (shouldClose) closeDetails();
+  };
+  card.addEventListener("pointerup", end);
+  card.addEventListener("pointercancel", end);
+})();
+
 // ------------------------------------------------------------------ start
 
+// place the sheet without the slide animation on first load
+$("#sidebar").classList.add("dragging");
+setSheet("half");
+requestAnimationFrame(() => requestAnimationFrame(() => $("#sidebar").classList.remove("dragging")));
+document.fonts?.ready.then(() => setSheet(sheet.state)); // re-measure once web fonts change text sizes
 $("#place-name").textContent = "Locating…";
 $("#place-coords").textContent = fmtCoords(state.center.lat, state.center.lon);
 map.setView(visibleCenter(L.latLng(state.center.lat, state.center.lon), 9), 9);
